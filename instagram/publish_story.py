@@ -21,6 +21,12 @@ Se una delle due pubblicazioni fallisce, l'altra viene comunque tentata: lo
 script esce in errore solo alla fine, così non succede che un problema su
 Facebook blocchi la storia su Instagram.
 
+Ritenti (dal 2/12/26): Meta ogni tanto rifiuta la pubblicazione con errori
+passeggeri. Instagram ritenta la pubblicazione fino a 5 volte e rifà il
+contenitore fino a 3 volte, controllando prima di ogni ritento che la storia
+non sia già uscita. Se un social fallisce comunque, lo script aspetta 5
+minuti e riprova solo quello, fino a 3 giri (circa 20 minuti al massimo).
+
 Variabili d'ambiente richieste (su GitHub stanno nei Secrets)
 -------------------------------------------------------------
 IG_USER_ID       ID numerico dell'account Instagram business
@@ -103,44 +109,102 @@ def immagine_raggiungibile(url):
         return False, str(e.reason), 0
 
 
-def pubblica_instagram(versione, ig_user, token, url_immagine):
-    """Storia su Instagram: prima il contenitore, poi la pubblicazione."""
-    log("-> Instagram: creo il contenitore...")
-    contenitore = richiedi(
-        f"{GRAPH}/{versione}/{ig_user}/media",
-        {"media_type": "STORIES", "image_url": url_immagine,
-         "access_token": token},
-    )
-    cid = contenitore.get("id")
-    if not cid:
-        raise ErroreMeta(f"Nessun id di contenitore nella risposta: {contenitore}")
+def storia_instagram_gia_uscita(versione, ig_user, token, dal_ts):
+    """True se su Instagram c'è una storia pubblicata dopo `dal_ts` (epoch).
 
-    # Meta elabora l'immagine in differita: se si pubblica subito risponde
-    # "Media ID is not available" (errore 9007). Si aspetta che il
-    # contenitore sia FINISHED, al massimo per circa 2 minuti.
-    for tentativo in range(24):
-        stato = richiedi(
-            f"{GRAPH}/{versione}/{cid}?"
-            + urllib.parse.urlencode({"fields": "status_code",
+    Serve prima di ogni ritento: se Meta ha risposto con un errore ma la
+    storia è uscita lo stesso, non la ripubblichiamo.
+    """
+    try:
+        r = richiedi(
+            f"{GRAPH}/{versione}/{ig_user}/stories?"
+            + urllib.parse.urlencode({"fields": "id,timestamp",
                                       "access_token": token}))
-        codice = stato.get("status_code", "")
-        if codice == "FINISHED":
-            break
-        if codice in ("ERROR", "EXPIRED"):
-            raise ErroreMeta(f"Meta non ha accettato l'immagine: {stato}")
-        time.sleep(5)
-    else:
-        raise ErroreMeta("Il contenitore non è pronto dopo 2 minuti")
-    log("[ok] Instagram: immagine elaborata da Meta")
+    except ErroreMeta as e:
+        log(f"- Instagram: non riesco a leggere le storie attive ({e})")
+        return False
+    for st in r.get("data", []):
+        ts = st.get("timestamp", "")
+        try:
+            quando = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S%z").timestamp()
+        except ValueError:
+            continue
+        if quando >= dal_ts - 60:
+            log(f"[ok] Instagram: la storia risulta già pubblicata (id {st.get('id')})")
+            return True
+    return False
 
-    pubblicato = richiedi(
-        f"{GRAPH}/{versione}/{ig_user}/media_publish",
-        {"creation_id": cid, "access_token": token},
-    )
-    mid = pubblicato.get("id")
-    if not mid:
-        raise ErroreMeta(f"Pubblicazione non confermata: {pubblicato}")
-    log(f"[ok] Instagram: storia pubblicata - id {mid}")
+
+def _errore_ritentabile(e):
+    """Errori Meta che di solito passano riprovando dopo qualche secondo."""
+    t = str(e)
+    return any(x in t for x in ('"code":24', "2207006", '"code":9007',
+                                "2207027", '"is_transient":true',
+                                '"code":1,', '"code":2,', "Rete non raggiungibile",
+                                "Meta ha risposto 5"))
+
+
+def pubblica_instagram(versione, ig_user, token, url_immagine, dal_ts):
+    """Storia su Instagram: contenitore, attesa elaborazione, pubblicazione.
+
+    2/12/26: Meta ha risposto "The requested resource does not exist"
+    (code 24, subcode 2207006) alla pubblicazione anche col contenitore
+    FINISHED. È un errore passeggero: si ritenta la pubblicazione più volte
+    e, se non basta, si rifà il contenitore da capo.
+    """
+    ultimo = None
+    for giro in range(1, 4):                       # fino a 3 contenitori
+        if giro > 1 and storia_instagram_gia_uscita(versione, ig_user, token, dal_ts):
+            return
+        log(f"-> Instagram: creo il contenitore (giro {giro}/3)...")
+        contenitore = richiedi(
+            f"{GRAPH}/{versione}/{ig_user}/media",
+            {"media_type": "STORIES", "image_url": url_immagine,
+             "access_token": token},
+        )
+        cid = contenitore.get("id")
+        if not cid:
+            raise ErroreMeta(f"Nessun id di contenitore nella risposta: {contenitore}")
+
+        # Meta elabora l'immagine in differita: si aspetta FINISHED (max ~2').
+        for tentativo in range(24):
+            stato = richiedi(
+                f"{GRAPH}/{versione}/{cid}?"
+                + urllib.parse.urlencode({"fields": "status_code",
+                                          "access_token": token}))
+            codice = stato.get("status_code", "")
+            if codice == "FINISHED":
+                break
+            if codice in ("ERROR", "EXPIRED"):
+                raise ErroreMeta(f"Meta non ha accettato l'immagine: {stato}")
+            time.sleep(5)
+        else:
+            ultimo = ErroreMeta("Il contenitore non è pronto dopo 2 minuti")
+            log(f"- Instagram: {ultimo}")
+            continue
+        log("[ok] Instagram: immagine elaborata da Meta")
+        time.sleep(5)          # piccolo margine: FINISHED a volte arriva in anticipo
+
+        for prova in range(1, 6):                  # fino a 5 pubblicazioni
+            try:
+                pubblicato = richiedi(
+                    f"{GRAPH}/{versione}/{ig_user}/media_publish",
+                    {"creation_id": cid, "access_token": token},
+                )
+                mid = pubblicato.get("id")
+                if not mid:
+                    raise ErroreMeta(f"Pubblicazione non confermata: {pubblicato}")
+                log(f"[ok] Instagram: storia pubblicata - id {mid}")
+                return
+            except ErroreMeta as e:
+                ultimo = e
+                log(f"- Instagram: tentativo {prova}/5 non riuscito: {e}")
+                if not _errore_ritentabile(e):
+                    break
+                if storia_instagram_gia_uscita(versione, ig_user, token, dal_ts):
+                    return
+                time.sleep(10 * prova)
+    raise ultimo or ErroreMeta("Instagram: pubblicazione non riuscita")
 
 
 def pubblica_facebook(versione, page_id, token, url_immagine):
@@ -230,28 +294,33 @@ def main():
         return 0
 
     # Instagram e Facebook sono indipendenti: se uno dei due fallisce,
-    # l'altro viene comunque tentato.
-    problemi = []
-
-    try:
-        pubblica_instagram(versione, ig_user, token, url_immagine)
-    except ErroreMeta as e:
-        log(f"[X] Instagram: {e}")
-        problemi.append("Instagram")
-
-    if page_id:
-        try:
-            pubblica_facebook(versione, page_id, token, url_immagine)
-        except ErroreMeta as e:
-            log(f"[X] Facebook: {e}")
-            problemi.append("Facebook")
-    else:
+    # l'altro viene comunque tentato. Chi fallisce viene ritentato fino a
+    # 3 volte a 5 minuti di distanza; chi è già uscito non si tocca più.
+    inizio = time.time()
+    da_fare = ["Instagram"] + (["Facebook"] if page_id else [])
+    if not page_id:
         log("- FB_PAGE_ID non impostato: salto Facebook.")
 
-    if problemi:
-        errore(f"Pubblicazione fallita su: {', '.join(problemi)}")
-    return 0
+    for giro in range(1, 4):
+        if giro > 1:
+            log(f"\n-> Giro di recupero {giro}/3 tra 5 minuti per: {', '.join(da_fare)}")
+            time.sleep(300)
+        falliti = []
+        for social in da_fare:
+            try:
+                if social == "Instagram":
+                    pubblica_instagram(versione, ig_user, token, url_immagine, inizio)
+                else:
+                    pubblica_facebook(versione, page_id, token, url_immagine)
+            except ErroreMeta as e:
+                log(f"[X] {social}: {e}")
+                falliti.append(social)
+        da_fare = falliti
+        if not da_fare:
+            return 0
 
+    errore(f"Pubblicazione fallita su: {', '.join(da_fare)} (dopo 3 giri)")
+    return 1
 
 if __name__ == "__main__":
     sys.exit(main())
